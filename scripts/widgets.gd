@@ -7,6 +7,7 @@ signal todo_completed(text: String)
 signal memo_typed
 signal stopwatch_changed(running: bool)
 signal stopwatch_reset
+signal stopwatch_lap(number: int, time: float)
 signal calc_key
 signal calc_result(value: float, error: bool)
 signal focused(kind: String)
@@ -17,7 +18,7 @@ signal home_saved(enabled: bool, hour: int, minute: int)
 const SAVE_PATH := "user://widgets.cfg"
 const KINDS := ["todo", "memo", "stopwatch", "calc", "lines", "home"]
 const TITLES := {"todo": "토비의 할 일", "memo": "토비의 메모", "stopwatch": "토비의 스톱워치", "calc": "토비의 계산기", "lines": "토비에게 대사 가르치기", "home": "귀가 시간 설정"}
-const SIZES := {"todo": Vector2i(270, 340), "memo": Vector2i(300, 340), "stopwatch": Vector2i(270, 210), "calc": Vector2i(260, 360), "lines": Vector2i(300, 330), "home": Vector2i(280, 270)}
+const SIZES := {"todo": Vector2i(270, 340), "memo": Vector2i(300, 340), "stopwatch": Vector2i(290, 380), "calc": Vector2i(280, 540), "lines": Vector2i(300, 330), "home": Vector2i(280, 270)}
 const CALC_KEYS := ["C", "±", "%", "÷", "7", "8", "9", "×", "4", "5", "6", "-", "1", "2", "3", "+", "0", ".", "←", "="]
 const COL_INK := Color("#4a3228")
 const COL_SOFT := Color("#9a8670")
@@ -48,9 +49,16 @@ var sw_running := false
 var sw_elapsed := 0.0
 var sw_label: Label
 var sw_button: Button
+var sw_laps: Array = []          # elapsed seconds at each [기록] press
+var sw_lap_list: VBoxContainer
+var mono_font: SystemFont
 
-var calc_display: Label
+var calc_display: LineEdit       # editable: drag-select part of the number and retype it
 var calc_expr: Label
+var calc_chain := ""             # what has been entered so far, e.g. "12 + 3 × "
+var calc_history: Array = []     # "12 + 3 = 15", newest first
+var calc_history_list: VBoxContainer
+var calc_syncing := false
 var calc_entry := "0"
 var calc_acc := 0.0
 var calc_op := ""
@@ -135,6 +143,7 @@ func save() -> void:
 	cfg.set_value("todo", "items", todo_items)
 	cfg.set_value("memo", "text", memo_edit.text if memo_edit else memo_text)
 	cfg.set_value("lines", "items", lines_items)
+	cfg.set_value("calc", "history", calc_history)
 	cfg.set_value("home", "enabled", home_enabled)
 	cfg.set_value("home", "hour", home_h)
 	cfg.set_value("home", "minute", home_m)
@@ -152,6 +161,7 @@ func _load() -> void:
 				todo_items.append({"text": str(item), "done": false})
 		memo_text = str(cfg.get_value("memo", "text", ""))
 		lines_items = cfg.get_value("lines", "items", [])
+		calc_history = cfg.get_value("calc", "history", [])
 		if lines_items.is_empty():
 			for line in str(cfg.get_value("lines", "text", "")).split("\n"):
 				if not line.strip_edges().is_empty():
@@ -247,7 +257,7 @@ func _add_todo_row(item: Dictionary) -> void:
 	var row := HBoxContainer.new()
 	var cb := CheckBox.new()
 	cb.button_pressed = done
-	cb.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	cb.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	cb.toggled.connect(_on_todo_toggled.bind(item))
 	row.add_child(cb)
 	var label := RichTextLabel.new()
@@ -262,7 +272,10 @@ func _add_todo_row(item: Dictionary) -> void:
 	label.text = "[s]%s[/s]" % text if done else text
 	label.add_theme_color_override("default_color", COL_SOFT if done else COL_INK)
 	row.add_child(label)
-	row.add_child(_delete_button(_on_todo_delete.bind(item)))
+	var del := _delete_button(_on_todo_delete.bind(item))
+	del.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(del)
+	row.alignment = BoxContainer.ALIGNMENT_BEGIN
 	todo_list.add_child(row)
 
 
@@ -499,36 +512,38 @@ func _on_home_confirm() -> void:
 
 func _build_stopwatch() -> void:
 	var v := _content("stopwatch")
-	var mono := SystemFont.new()
-	mono.font_names = PackedStringArray(["SF Mono", "Menlo", "Consolas", "monospace"])
+	mono_font = SystemFont.new()
+	mono_font.font_names = PackedStringArray(["SF Mono", "Menlo", "Consolas", "monospace"])
 	sw_label = Label.new()
 	sw_label.text = format_time(0.0)
 	sw_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	sw_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	sw_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	sw_label.add_theme_font_override("font", mono)
+	sw_label.add_theme_font_override("font", mono_font)
 	sw_label.add_theme_font_size_override("font_size", 40)
 	v.add_child(sw_label)
 	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 8)
+	row.add_theme_constant_override("separation", 6)
 	v.add_child(row)
-	sw_button = Button.new()
-	sw_button.text = "시작"
-	sw_button.focus_mode = Control.FOCUS_NONE
-	sw_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	sw_button.add_theme_stylebox_override("normal", _accent_box())
-	sw_button.add_theme_color_override("font_color", Color.WHITE)
-	sw_button.add_theme_color_override("font_hover_color", Color.WHITE)
-	sw_button.pressed.connect(_sw_toggle)
-	row.add_child(sw_button)
-	var reset := Button.new()
-	reset.text = "초기화"
-	reset.focus_mode = Control.FOCUS_NONE
-	reset.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	reset.pressed.connect(_sw_reset)
-	row.add_child(reset)
-	_hint(v, "스페이스바로도 시작/정지할 수 있어요")
+	sw_button = _sw_button(row, "시작", _sw_toggle, true)
+	_sw_button(row, "기록", _sw_lap, false)
+	_sw_button(row, "초기화", _sw_reset, false)
+	sw_lap_list = _scroll_list(v)
+	_hint(v, "스페이스바: 시작/정지 · Enter: 기록")
+	_rebuild_laps()
 	window_of("stopwatch").window_input.connect(_on_sw_input)
+
+
+func _sw_button(row: HBoxContainer, text: String, on_press: Callable, accent: bool) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.focus_mode = Control.FOCUS_NONE
+	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	if accent:
+		b.add_theme_stylebox_override("normal", _accent_box())
+		b.add_theme_color_override("font_color", Color.WHITE)
+		b.add_theme_color_override("font_hover_color", Color.WHITE)
+	b.pressed.connect(on_press)
+	row.add_child(b)
+	return b
 
 
 func _sw_toggle() -> void:
@@ -537,19 +552,65 @@ func _sw_toggle() -> void:
 	stopwatch_changed.emit(sw_running)
 
 
+func _sw_lap() -> void:
+	if sw_elapsed <= 0.0:
+		return
+	sw_laps.append(sw_elapsed)
+	_rebuild_laps()
+	stopwatch_lap.emit(sw_laps.size(), sw_elapsed)
+
+
 func _sw_reset() -> void:
 	sw_running = false
 	sw_elapsed = 0.0
+	sw_laps.clear()
 	sw_label.text = format_time(0.0)
 	sw_button.text = "시작"
+	_rebuild_laps()
 	stopwatch_reset.emit()
+
+
+## Newest record on top: "기록 3   01:02.34   +00:20.10".
+func _rebuild_laps() -> void:
+	_clear(sw_lap_list)
+	if sw_laps.is_empty():
+		var empty := Label.new()
+		empty.text = "[기록]을 누르면 여기에 쌓여요"
+		empty.add_theme_color_override("font_color", COL_SOFT)
+		sw_lap_list.add_child(empty)
+		return
+	for i in range(sw_laps.size() - 1, -1, -1):
+		var t := float(sw_laps[i])
+		var split := t - (float(sw_laps[i - 1]) if i > 0 else 0.0)
+		var row := HBoxContainer.new()
+		var num := Label.new()
+		num.text = "기록 %d" % (i + 1)
+		num.custom_minimum_size = Vector2(64, 0)
+		row.add_child(num)
+		var total := Label.new()
+		total.text = format_time(t)
+		total.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		total.add_theme_font_override("font", mono_font)
+		row.add_child(total)
+		var diff := Label.new()
+		diff.text = "+" + format_time(split)
+		diff.add_theme_font_override("font", mono_font)
+		diff.add_theme_color_override("font_color", COL_SOFT)
+		row.add_child(diff)
+		sw_lap_list.add_child(row)
 
 
 func _on_sw_input(event: InputEvent) -> void:
 	var k := event as InputEventKey
-	if k and k.pressed and not k.echo and k.keycode == KEY_SPACE:
+	if k == null or not k.pressed or k.echo:
+		return
+	if k.keycode == KEY_SPACE:
 		_sw_toggle()
-		window_of("stopwatch").set_input_as_handled()
+	elif k.keycode == KEY_ENTER or k.keycode == KEY_KP_ENTER:
+		_sw_lap()
+	else:
+		return
+	window_of("stopwatch").set_input_as_handled()
 
 
 # --- Calculator -------------------------------------------------------
@@ -558,13 +619,16 @@ func _build_calc() -> void:
 	var v := _content("calc")
 	calc_expr = Label.new()
 	calc_expr.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	calc_expr.clip_text = true
 	calc_expr.add_theme_font_size_override("font_size", 13)
 	calc_expr.add_theme_color_override("font_color", COL_SOFT)
 	v.add_child(calc_expr)
-	calc_display = Label.new()
-	calc_display.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	calc_display.clip_text = true
-	calc_display.add_theme_font_size_override("font_size", 30)
+	calc_display = LineEdit.new()
+	calc_display.alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	calc_display.max_length = 20
+	calc_display.add_theme_font_size_override("font_size", 28)
+	calc_display.tooltip_text = "숫자 일부를 드래그해서 골라 고칠 수 있어요"
+	calc_display.text_changed.connect(_on_calc_typed)
 	v.add_child(calc_display)
 	var grid := GridContainer.new()
 	grid.columns = 4
@@ -585,8 +649,33 @@ func _build_calc() -> void:
 			b.add_theme_color_override("font_hover_color", Color.WHITE)
 		b.pressed.connect(_calc_press.bind(key))
 		grid.add_child(b)
+
+	var head := HBoxContainer.new()
+	v.add_child(head)
+	var title := Label.new()
+	title.text = "계산 기록"
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title.add_theme_font_size_override("font_size", 13)
+	title.add_theme_color_override("font_color", COL_SOFT)
+	head.add_child(title)
+	var wipe := Button.new()
+	wipe.text = "지우기"
+	wipe.flat = true
+	wipe.focus_mode = Control.FOCUS_NONE
+	wipe.add_theme_font_size_override("font_size", 12)
+	wipe.pressed.connect(_calc_clear_history)
+	head.add_child(wipe)
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size = Vector2(0, 96)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	v.add_child(scroll)
+	calc_history_list = VBoxContainer.new()
+	calc_history_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(calc_history_list)
+
 	window_of("calc").window_input.connect(_on_calc_input)
 	_calc_refresh()
+	_rebuild_calc_history()
 
 
 func _on_calc_input(event: InputEvent) -> void:
@@ -595,26 +684,92 @@ func _on_calc_input(event: InputEvent) -> void:
 		return
 	var key := ""
 	var ch := char(k.unicode) if k.unicode > 0 else ""
-	if ch in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "+", "-", "%"]:
-		key = ch
-	elif ch == "*":
+	var editing := calc_display.has_focus()
+	if ch == "*":
 		key = "×"
 	elif ch == "/":
 		key = "÷"
+	elif ch in ["+", "%"]:
+		key = ch
+	elif ch == "-" and not (editing and calc_display.caret_column == 0):
+		key = "-"
 	elif ch == "=" or k.keycode == KEY_ENTER or k.keycode == KEY_KP_ENTER:
 		key = "="
-	elif k.keycode == KEY_BACKSPACE:
-		key = "←"
-	elif k.keycode == KEY_ESCAPE or k.keycode == KEY_DELETE:
+	elif k.keycode == KEY_ESCAPE:
 		key = "C"
+	elif not editing:
+		# with the field unfocused the keyboard drives the keypad as before
+		if ch in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "."]:
+			key = ch
+		elif k.keycode == KEY_BACKSPACE:
+			key = "←"
+		elif k.keycode == KEY_DELETE:
+			key = "C"
+	# anything else typed into the focused field edits it directly
 	if key != "":
 		_calc_press(key)
 		window_of("calc").set_input_as_handled()
 
 
+## Direct edits in the display: keep digits, one dot and a leading minus.
+func _on_calc_typed(text: String) -> void:
+	if calc_syncing:
+		return
+	var clean := _calc_sanitize(text)
+	if clean != text:
+		var caret := calc_display.caret_column
+		_calc_set_text(clean, mini(caret, clean.length()))
+	var value := clean if not (clean in ["", "-", ".", "-."]) else "0"
+	if value == calc_entry and calc_new:
+		return
+	calc_error = false
+	calc_entry = value
+	calc_new = false
+	calc_key.emit()
+
+
+func _calc_sanitize(t: String) -> String:
+	var out := ""
+	var dot := false
+	for i in t.length():
+		var c := t[i]
+		if c >= "0" and c <= "9":
+			out += c
+		elif c == "." and not dot:
+			dot = true
+			out += c
+		elif c == "-" and out.is_empty():
+			out += c
+	return out
+
+
+func _calc_set_text(text: String, caret: int) -> void:
+	calc_syncing = true
+	calc_display.text = text
+	calc_display.caret_column = caret
+	calc_syncing = false
+
+
+## Replaces the dragged-over part of the display with `piece` (digit, "." or "").
+func _calc_replace_selection(piece: String) -> void:
+	var a := calc_display.get_selection_from_column()
+	var b := calc_display.get_selection_to_column()
+	var t := calc_display.text
+	var merged := _calc_sanitize(t.substr(0, a) + piece + t.substr(b))
+	calc_display.deselect()
+	calc_entry = merged if not (merged in ["", "-", ".", "-."]) else "0"
+	calc_new = false
+	_calc_set_text(merged, mini(a + piece.length(), merged.length()))
+	calc_key.emit()
+
+
 func _calc_press(key: String) -> void:
 	if calc_error and key != "C":
 		_calc_clear()
+	var is_digit := key.length() == 1 and ((key >= "0" and key <= "9") or key == ".")
+	if calc_display.has_selection() and not calc_new and (is_digit or key == "←"):
+		_calc_replace_selection(key if is_digit else "")
+		return
 	match key:
 		"C":
 			_calc_clear()
@@ -623,6 +778,7 @@ func _calc_press(key: String) -> void:
 				calc_entry = calc_entry.substr(1)
 			elif calc_entry != "0":
 				calc_entry = "-" + calc_entry
+			calc_new = false
 		"%":
 			calc_entry = format_number(float(calc_entry) / 100.0)
 		"←":
@@ -631,20 +787,28 @@ func _calc_press(key: String) -> void:
 				if calc_entry.is_empty() or calc_entry == "-":
 					calc_entry = "0"
 		"÷", "×", "-", "+":
-			if calc_op != "" and not calc_new:
-				if not _calc_apply():
-					_calc_fail()
-					return
+			if calc_op != "" and calc_new:
+				# changing my mind about the operator
+				calc_chain = calc_chain.left(-2) + key + " "
 			else:
-				calc_acc = float(calc_entry)
+				calc_chain += "%s %s " % [calc_entry, key]
+				if calc_op != "":
+					if not _calc_apply():
+						_calc_fail()
+						return
+				else:
+					calc_acc = float(calc_entry)
 			calc_op = key
 			calc_new = true
 		"=":
 			if calc_op != "":
+				var expr := calc_chain + calc_entry
 				if not _calc_apply():
 					_calc_fail()
 					return
 				calc_op = ""
+				calc_chain = ""
+				_calc_add_history("%s = %s" % [expr, calc_entry])
 			calc_new = true
 			_calc_refresh()
 			calc_key.emit()
@@ -684,7 +848,7 @@ func _calc_apply() -> bool:
 func _calc_fail() -> void:
 	_calc_clear()
 	calc_error = true
-	calc_display.text = "0으로 못 나눠요"
+	_calc_set_text("0으로 못 나눠요", 0)
 	calc_key.emit()
 	calc_result.emit(0.0, true)
 
@@ -693,14 +857,64 @@ func _calc_clear() -> void:
 	calc_entry = "0"
 	calc_acc = 0.0
 	calc_op = ""
+	calc_chain = ""
 	calc_new = true
 	calc_error = false
 	_calc_refresh()
 
 
 func _calc_refresh() -> void:
-	calc_display.text = calc_entry
-	calc_expr.text = "%s %s" % [format_number(calc_acc), calc_op] if calc_op != "" else ""
+	_calc_set_text(calc_entry, calc_entry.length())
+	if calc_new and calc_display.has_focus():
+		calc_display.select_all()   # the next digit typed starts a fresh number
+	calc_expr.text = calc_chain
+
+
+func _calc_add_history(line: String) -> void:
+	calc_history.push_front(line)
+	while calc_history.size() > 30:
+		calc_history.pop_back()
+	_rebuild_calc_history()
+	save()
+
+
+func _calc_clear_history() -> void:
+	calc_history.clear()
+	_rebuild_calc_history()
+	save()
+
+
+## Past results, newest first; click one to bring its answer back.
+func _rebuild_calc_history() -> void:
+	_clear(calc_history_list)
+	if calc_history.is_empty():
+		var empty := Label.new()
+		empty.text = "아직 계산 기록이 없어요"
+		empty.add_theme_font_size_override("font_size", 13)
+		empty.add_theme_color_override("font_color", COL_SOFT)
+		calc_history_list.add_child(empty)
+		return
+	for line in calc_history:
+		var b := Button.new()
+		b.text = str(line)
+		b.flat = true
+		b.focus_mode = Control.FOCUS_NONE
+		b.alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		b.clip_text = true
+		b.tooltip_text = "눌러서 결과 불러오기"
+		b.add_theme_font_size_override("font_size", 13)
+		b.pressed.connect(_calc_load.bind(str(line).get_slice(" = ", 1)))
+		calc_history_list.add_child(b)
+
+
+func _calc_load(value: String) -> void:
+	calc_error = false
+	calc_entry = _calc_sanitize(value)
+	if calc_entry.is_empty():
+		calc_entry = "0"
+	calc_new = false
+	_calc_refresh()
+	calc_key.emit()
 
 
 # --- Look -------------------------------------------------------------

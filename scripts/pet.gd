@@ -251,6 +251,7 @@ func _ready() -> void:
 	widgets.memo_typed.connect(_on_memo_typed)
 	widgets.stopwatch_changed.connect(_on_stopwatch_changed)
 	widgets.stopwatch_reset.connect(_on_stopwatch_reset)
+	widgets.stopwatch_lap.connect(_on_stopwatch_lap)
 	widgets.calc_key.connect(_on_calc_key)
 	widgets.calc_result.connect(_on_calc_result)
 	widgets.focused.connect(_on_widget_focused)
@@ -1459,6 +1460,13 @@ func _on_stopwatch_changed(running: bool) -> void:
 	elif widgets.sw_elapsed > 0.0:
 		_cleanup_specials()
 		_enter("record")
+
+
+func _on_stopwatch_lap(number: int, time: float) -> void:
+	widget_focus = "stopwatch"
+	if state in CALM or state == "timekeep":
+		_say("기록 %d! %s" % [number, widgets.format_time(time)], 1.6)
+		_spawn_spark(_anchor_of(Vector2(30, -60)))
 
 
 func _on_stopwatch_reset() -> void:
